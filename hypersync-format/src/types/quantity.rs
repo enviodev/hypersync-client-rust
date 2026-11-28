@@ -41,7 +41,7 @@ impl Default for Quantity {
 
 impl<const N: usize> From<[u8; N]> for Quantity {
     fn from(buf: [u8; N]) -> Self {
-        Self(buf.into())
+        Self::from(canonicalize_bytes(buf.into()))
     }
 }
 
@@ -235,6 +235,32 @@ mod tests {
     fn test_deserialize_empty() {
         use serde_test::Configure;
         assert_de_tokens(&Quantity::default().readable(), &[Token::Str("0x")]);
+    }
+
+    #[test]
+    fn test_from_array_canonicalizes_leading_zeroes() {
+        let quantity = Quantity::from([0, 0, 0x42]);
+        assert_eq!(quantity, Quantity::from(0x42u64));
+        assert_eq!(quantity.as_ref(), &[0x42]);
+    }
+
+    #[test]
+    fn test_from_array_zero() {
+        assert_eq!(Quantity::from([0; 8]), Quantity::default());
+    }
+
+    #[test]
+    fn test_from_array_json_roundtrip() {
+        let quantity = Quantity::from(42u64.to_be_bytes());
+        let json = serde_json::to_string(&quantity).unwrap();
+        let decoded: Quantity = serde_json::from_str(&json).unwrap();
+        assert_eq!(quantity, decoded);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_from_array_empty() {
+        let _ = Quantity::from([]);
     }
 
     #[test]
