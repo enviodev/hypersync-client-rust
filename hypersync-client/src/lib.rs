@@ -774,23 +774,55 @@ impl Client {
         EventResponse::try_from_arrow_response(&arrow_response, &event_join_strategy)
     }
 
+    /// Sends a single billed query HTTP request, acquiring an in-flight rate-limit permit
+    /// around the send when proactive sleep is enabled and releasing it as soon as response
+    /// headers are observed (before body download and Arrow parsing).
+    async fn send_query_request(
+        &self,
+        req: reqwest::RequestBuilder,
+        wait_on_rate_limit: bool,
+    ) -> std::result::Result<(reqwest::Response, RateLimitInfo), HyperSyncResponseError> {
+        let permit = if self.inner.proactive_rate_limit_sleep {
+            if wait_on_rate_limit {
+                Some(self.inner.rate_limit.acquire_permit().await)
+            } else if let Some(rate_limit) = self.get_proactive_rate_limit_info() {
+                return Err(HyperSyncResponseError::RateLimited { rate_limit });
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let sent_at = tokio::time::Instant::now();
+        let res = req.send().await.context("execute http req")?;
+        let rate_limit = RateLimitInfo::from_response(&res);
+        self.inner
+            .rate_limit
+            .observe(&rate_limit, sent_at, tokio::time::Instant::now());
+        drop(permit);
+        Ok((res, rate_limit))
+    }
+
     /// Executes query once and returns the result using JSON serialization.
     async fn get_arrow_impl_json(
         &self,
         query: &Query,
+        wait_on_rate_limit: bool,
     ) -> std::result::Result<ArrowImplResponse, HyperSyncResponseError> {
         let mut url = self.inner.url.clone();
         let mut segments = url.path_segments_mut().ok().context("get path segments")?;
         segments.push("query");
         segments.push("arrow-ipc");
         std::mem::drop(segments);
-        let req = self.inner.http_client.request(Method::POST, url);
+        let req = self
+            .inner
+            .http_client
+            .request(Method::POST, url)
+            .json(&query);
 
-        let res = req.json(&query).send().await.context("execute http req")?;
-
+        let (res, rate_limit) = self.send_query_request(req, wait_on_rate_limit).await?;
         let status = res.status();
-        let rate_limit = RateLimitInfo::from_response(&res);
-        self.update_rate_limit_state(&rate_limit);
 
         if status == StatusCode::PAYLOAD_TOO_LARGE {
             return Err(HyperSyncResponseError::PayloadTooLarge);
@@ -834,6 +866,7 @@ impl Client {
     async fn get_arrow_impl_capnp(
         &self,
         query: &Query,
+        wait_on_rate_limit: bool,
     ) -> std::result::Result<ArrowImplResponse, HyperSyncResponseError> {
         let mut url = self.inner.url.clone();
         let mut segments = url.path_segments_mut().ok().context("get path segments")?;
@@ -859,17 +892,14 @@ impl Client {
                 query_with_id
             };
 
-            let req = self.inner.http_client.request(Method::POST, url.clone());
+            let req = self
+                .inner
+                .http_client
+                .request(Method::POST, url.clone())
+                .body(query_with_id);
 
-            let res = req
-                .body(query_with_id)
-                .send()
-                .await
-                .context("execute http req")?;
-
+            let (res, rate_limit) = self.send_query_request(req, wait_on_rate_limit).await?;
             let status = res.status();
-            let rate_limit = RateLimitInfo::from_response(&res);
-            self.update_rate_limit_state(&rate_limit);
 
             if status == StatusCode::PAYLOAD_TOO_LARGE {
                 return Err(HyperSyncResponseError::PayloadTooLarge);
@@ -929,17 +959,14 @@ impl Client {
             bytes
         };
 
-        let req = self.inner.http_client.request(Method::POST, url);
+        let req = self
+            .inner
+            .http_client
+            .request(Method::POST, url)
+            .body(full_query_bytes);
 
-        let res = req
-            .body(full_query_bytes)
-            .send()
-            .await
-            .context("execute http req")?;
-
+        let (res, rate_limit) = self.send_query_request(req, wait_on_rate_limit).await?;
         let status = res.status();
-        let rate_limit = RateLimitInfo::from_response(&res);
-        self.update_rate_limit_state(&rate_limit);
 
         if status == StatusCode::PAYLOAD_TOO_LARGE {
             return Err(HyperSyncResponseError::PayloadTooLarge);
@@ -974,12 +1001,17 @@ impl Client {
     async fn get_arrow_impl(
         &self,
         query: &Query,
+        wait_on_rate_limit: bool,
     ) -> std::result::Result<ArrowImplResponse, HyperSyncResponseError> {
         let mut query = query.clone();
         loop {
             let res = match self.inner.serialization_format {
-                SerializationFormat::Json => self.get_arrow_impl_json(&query).await,
-                SerializationFormat::CapnProto { .. } => self.get_arrow_impl_capnp(&query).await,
+                SerializationFormat::Json => {
+                    self.get_arrow_impl_json(&query, wait_on_rate_limit).await
+                }
+                SerializationFormat::CapnProto { .. } => {
+                    self.get_arrow_impl_capnp(&query, wait_on_rate_limit).await
+                }
             };
             match res {
                 Ok(res) => return Ok(res),
@@ -1035,24 +1067,7 @@ impl Client {
         let mut err = anyhow!("");
 
         for _ in 0..self.inner.max_num_retries + 1 {
-            let _permit = if self.inner.proactive_rate_limit_sleep {
-                if wait_on_rate_limit {
-                    Some(self.inner.rate_limit.acquire_permit().await)
-                } else if let Some(rate_limit) = self.get_proactive_rate_limit_info() {
-                    return Err(anyhow::anyhow!(HyperSyncResponseError::RateLimited {
-                        rate_limit
-                    }));
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            let res = self.get_arrow_impl(query).await;
-            drop(_permit);
-
-            match res {
+            match self.get_arrow_impl(query, wait_on_rate_limit).await {
                 Ok(res) => {
                     return Ok(res);
                 }
@@ -1062,7 +1077,10 @@ impl Client {
                             rate_limit
                         }));
                     }
-                    let wait_secs = rate_limit.suggested_wait_secs().unwrap_or(1) + 1;
+                    let wait_secs = rate_limit
+                        .suggested_wait_secs()
+                        .unwrap_or(1)
+                        .saturating_add(1);
                     log::warn!(
                         "rate limited by server ({rate_limit}), waiting {wait_secs}s before retry. To increase your rate limits, upgrade your plan at https://envio.dev/app/api-tokens. For more info: https://docs.envio.dev/docs/HyperSync/api-tokens"
                     );
@@ -1402,13 +1420,6 @@ impl Client {
     /// requests, for example when coordinating rate limits across multiple systems.
     pub async fn wait_for_rate_limit(&self) {
         self.inner.rate_limit.wait_if_exhausted().await;
-    }
-
-    /// Updates the internally tracked rate limit state with the current timestamp.
-    fn update_rate_limit_state(&self, rate_limit: &RateLimitInfo) {
-        self.inner
-            .rate_limit
-            .observe(rate_limit, tokio::time::Instant::now());
     }
 
     /// Getter for url field.

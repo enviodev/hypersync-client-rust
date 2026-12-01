@@ -177,12 +177,14 @@ impl RateLimitTracker {
             .map(|snapshot| snapshot.info.clone())
     }
 
-    /// Records rate-limit headers captured at `captured_at` (when response headers arrived).
+    /// Records rate-limit headers for a request sent at `sent_at` and observed at `now`.
     ///
-    /// Ignores stale out-of-order responses from an older window or with a higher `remaining`
-    /// count within the same window so concurrent workers cannot clear a depleted state or
-    /// poison a freshly reset window.
-    pub(crate) fn observe(&self, rate_limit: &RateLimitInfo, captured_at: Instant) {
+    /// `reset_at` is anchored to `sent_at` because the gateway computes `x-ratelimit-reset`
+    /// when the request arrives rather than when a slow query finishes. Ignores stale
+    /// out-of-order responses from an older window or with a higher `remaining` count within
+    /// the same window so concurrent workers cannot clear a depleted state or poison a
+    /// freshly reset window.
+    pub(crate) fn observe(&self, rate_limit: &RateLimitInfo, sent_at: Instant, now: Instant) {
         if rate_limit.limit.is_none()
             && rate_limit.remaining.is_none()
             && rate_limit.reset_secs.is_none()
@@ -191,15 +193,30 @@ impl RateLimitTracker {
         }
         let new_reset_at = rate_limit
             .reset_secs
-            .map(|secs| captured_at + Duration::from_secs(secs));
+            .and_then(|secs| sent_at.checked_add(Duration::from_secs(secs)));
         let mut state = self.state.lock().expect("rate_limit_state mutex poisoned");
         let accept = match &state.snapshot {
             None => true,
             Some(prev) => match (prev.reset_at, new_reset_at) {
                 (Some(prev_reset), Some(new_reset)) => {
-                    if captured_at >= prev_reset || new_reset > prev_reset + WINDOW_JITTER {
-                        true
-                    } else if new_reset + WINDOW_JITTER < prev_reset {
+                    if now >= prev_reset {
+                        // Previous window has elapsed; ignore responses whose own window
+                        // has already ended.
+                        new_reset > now || prev.info.remaining.is_none()
+                    } else if prev_reset
+                        .checked_add(WINDOW_JITTER)
+                        .is_some_and(|threshold| new_reset > threshold)
+                    {
+                        // Before `prev_reset`, only treat a deadline jump as a new window
+                        // when `remaining` actually replenished.
+                        match (prev.info.remaining, rate_limit.remaining) {
+                            (Some(prev_rem), Some(new_rem)) => new_rem > prev_rem,
+                            _ => true,
+                        }
+                    } else if new_reset
+                        .checked_add(WINDOW_JITTER)
+                        .is_some_and(|threshold| threshold < prev_reset)
+                    {
                         false
                     } else {
                         match (prev.info.remaining, rate_limit.remaining) {
@@ -208,6 +225,9 @@ impl RateLimitTracker {
                             (None, _) => true,
                         }
                     }
+                }
+                (Some(prev_reset), None) if rate_limit.reset_secs.is_some() && now < prev_reset => {
+                    false
                 }
                 _ => true,
             },
@@ -305,16 +325,14 @@ impl RateLimitTracker {
                     );
                     tokio::time::sleep(wait).await;
                 }
-                Err(WaitAction::InFlight(reset_at)) => {
-                    match reset_at.and_then(|r| r.checked_duration_since(Instant::now())) {
-                        Some(until_reset) if !until_reset.is_zero() => {
-                            tokio::select! {
-                                () = notified => {}
-                                () = tokio::time::sleep(until_reset) => {}
-                            }
-                        }
-                        _ => notified.await,
+                Err(WaitAction::InFlight(Some(reset_at))) => {
+                    tokio::select! {
+                        () = notified => {}
+                        () = tokio::time::sleep_until(reset_at) => {}
                     }
+                }
+                Err(WaitAction::InFlight(None)) => {
+                    notified.await;
                 }
             }
         }
@@ -441,6 +459,7 @@ mod tests {
                 cost: Some(1),
             },
             t0,
+            t0,
         );
 
         let (info, wait) = tracker
@@ -474,6 +493,7 @@ mod tests {
                 cost: Some(1),
             },
             t0,
+            t0,
         );
 
         // Request A from earlier in the same window arrives 100ms later with higher remaining:
@@ -485,6 +505,7 @@ mod tests {
                 reset_secs: Some(20),
                 cost: Some(1),
             },
+            t0,
             t0 + Duration::from_millis(100),
         );
         assert_eq!(tracker.latest_info().unwrap().remaining, Some(0));
@@ -498,10 +519,11 @@ mod tests {
                 cost: Some(1),
             },
             t0 + Duration::from_secs(5),
+            t0 + Duration::from_secs(5),
         );
         assert_eq!(tracker.latest_info().unwrap().reset_secs, Some(15));
 
-        // Window rolls over (reset jumps to ~t0 + 79s): accepted.
+        // Window rolls over (reset jumps to ~t0 + 79s and remaining replenishes): accepted.
         tracker.observe(
             &RateLimitInfo {
                 limit: Some(100),
@@ -509,6 +531,7 @@ mod tests {
                 reset_secs: Some(60),
                 cost: Some(1),
             },
+            t0 + Duration::from_secs(19),
             t0 + Duration::from_secs(19),
         );
         assert_eq!(tracker.latest_info().unwrap().remaining, Some(99));
@@ -521,9 +544,98 @@ mod tests {
                 reset_secs: Some(1),
                 cost: Some(1),
             },
+            t0 + Duration::from_secs(19),
             t0 + Duration::from_secs(19) + Duration::from_millis(50),
         );
         assert_eq!(tracker.latest_info().unwrap().remaining, Some(99));
+    }
+
+    #[test]
+    fn test_observe_slow_earlier_response_does_not_clear_exhausted_state() {
+        let tracker = RateLimitTracker::new();
+        let t0 = Instant::now();
+
+        // Window ends at t0 + 60s. Fast request sent at t0 + 4s exhausts the window.
+        tracker.observe(
+            &RateLimitInfo {
+                limit: Some(100),
+                remaining: Some(0),
+                reset_secs: Some(56),
+                cost: Some(1),
+            },
+            t0 + Duration::from_secs(4),
+            t0 + Duration::from_secs(4),
+        );
+
+        // Slow request sent at t0 (gateway decided remaining=5, reset=60 at t0) finishes 5s later:
+        // anchored at sent_at (t0), its deadline is t0 + 60s (same window), so it is ignored.
+        tracker.observe(
+            &RateLimitInfo {
+                limit: Some(100),
+                remaining: Some(5),
+                reset_secs: Some(60),
+                cost: Some(1),
+            },
+            t0,
+            t0 + Duration::from_secs(5),
+        );
+        assert_eq!(tracker.latest_info().unwrap().remaining, Some(0));
+
+        // Even if a skewed response's deadline jumps past WINDOW_JITTER before prev_reset,
+        // it is ignored when `remaining` does not replenish.
+        tracker.observe(
+            &RateLimitInfo {
+                limit: Some(100),
+                remaining: Some(0),
+                reset_secs: Some(60),
+                cost: Some(1),
+            },
+            t0 + Duration::from_secs(5),
+            t0 + Duration::from_secs(5),
+        );
+        assert_eq!(tracker.latest_info().unwrap().reset_secs, Some(56));
+    }
+
+    #[test]
+    fn test_observe_overflowing_reset_secs_does_not_panic() {
+        let tracker = RateLimitTracker::new();
+        let t0 = Instant::now();
+
+        // Huge reset_secs overflowing Instant::checked_add must not panic.
+        tracker.observe(
+            &RateLimitInfo {
+                limit: Some(100),
+                remaining: Some(0),
+                reset_secs: Some(u64::MAX),
+                cost: Some(1),
+            },
+            t0,
+            t0,
+        );
+        assert!(tracker.proactive_wait_at(t0).is_none());
+
+        // Normal observation afterwards replaces it and stays protected from subsequent huge values.
+        tracker.observe(
+            &RateLimitInfo {
+                limit: Some(100),
+                remaining: Some(0),
+                reset_secs: Some(20),
+                cost: Some(1),
+            },
+            t0,
+            t0,
+        );
+        tracker.observe(
+            &RateLimitInfo {
+                limit: Some(100),
+                remaining: Some(50),
+                reset_secs: Some(u64::MAX),
+                cost: Some(1),
+            },
+            t0 + Duration::from_secs(1),
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(tracker.latest_info().unwrap().reset_secs, Some(20));
     }
 
     #[tokio::test(start_paused = true)]
@@ -537,6 +649,7 @@ mod tests {
                 reset_secs: Some(20),
                 cost: Some(1),
             },
+            start,
             start,
         );
 
@@ -552,6 +665,7 @@ mod tests {
         use std::sync::Arc;
 
         let tracker = Arc::new(RateLimitTracker::new());
+        let t0 = Instant::now();
         tracker.observe(
             &RateLimitInfo {
                 limit: Some(100),
@@ -559,7 +673,8 @@ mod tests {
                 reset_secs: Some(30),
                 cost: Some(10),
             },
-            Instant::now(),
+            t0,
+            t0,
         );
 
         // Remaining budget is 20 with cost 10 => 2 permits available immediately.
@@ -570,6 +685,7 @@ mod tests {
         let t_wait = Arc::clone(&tracker);
         let waiter = tokio::spawn(async move {
             let _p = t_wait.acquire_permit().await;
+            Instant::now()
         });
         tokio::task::yield_now().await;
         assert!(!waiter.is_finished());
@@ -582,15 +698,18 @@ mod tests {
                 reset_secs: Some(29),
                 cost: Some(10),
             },
+            t0,
             Instant::now(),
         );
         drop(p1);
         tokio::task::yield_now().await;
         assert!(!waiter.is_finished());
 
-        // Second finishes without depleting the remaining 10 => waiter proceeds immediately.
+        // Second finishes without depleting the remaining 10 => waiter proceeds immediately
+        // without advancing paused time to the 30s reset.
         drop(p2);
-        waiter.await.expect("waiter acquires permit");
+        let acquired_at = waiter.await.expect("waiter acquires permit");
+        assert_eq!(acquired_at, t0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -607,6 +726,7 @@ mod tests {
                 cost: Some(1),
             },
             t0,
+            t0,
         );
 
         let p1 = tracker.acquire_permit().await;
@@ -620,6 +740,7 @@ mod tests {
 
         // Advance 3s, then p1 finishes having exhausted the window (7s left).
         tokio::time::advance(Duration::from_secs(3)).await;
+        let now = Instant::now();
         tracker.observe(
             &RateLimitInfo {
                 limit: Some(100),
@@ -627,11 +748,43 @@ mod tests {
                 reset_secs: Some(7),
                 cost: Some(1),
             },
-            Instant::now(),
+            now,
+            now,
         );
         drop(p1);
 
         let acquired_at = waiter.await.expect("waiter completes after reset");
+        assert_eq!(acquired_at.duration_since(t0), Duration::from_secs(10));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_acquire_permit_wakes_at_window_reset_while_in_flight_still_held() {
+        use std::sync::Arc;
+
+        let tracker = Arc::new(RateLimitTracker::new());
+        let t0 = Instant::now();
+        tracker.observe(
+            &RateLimitInfo {
+                limit: Some(100),
+                remaining: Some(1),
+                reset_secs: Some(10),
+                cost: Some(1),
+            },
+            t0,
+            t0,
+        );
+
+        let _p1 = tracker.acquire_permit().await;
+        let t_wait = Arc::clone(&tracker);
+        let waiter = tokio::spawn(async move {
+            let _p = t_wait.acquire_permit().await;
+            Instant::now()
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+
+        // Even if `_p1` never finishes, the waiter wakes as soon as `reset_at` elapses.
+        let acquired_at = waiter.await.expect("waiter wakes at reset");
         assert_eq!(acquired_at.duration_since(t0), Duration::from_secs(10));
     }
 }
