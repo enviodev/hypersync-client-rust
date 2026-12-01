@@ -51,6 +51,7 @@ pub use metrics::{
     SIZE_BUCKET_LABELS,
 };
 pub use rate_limit::RateLimitInfo;
+use rate_limit::RateLimitTracker;
 pub use types::{
     ArrowResponse, ArrowResponseData, EventResponse, QueryResponse, RateLimitResponse,
 };
@@ -152,9 +153,8 @@ struct ClientInner {
     retry_ceiling_ms: u64,
     /// Query serialization format to use for HTTP requests.
     serialization_format: SerializationFormat,
-    /// Most recently observed rate limit info from the server, paired with the
-    /// instant it was captured so elapsed time can be subtracted from `reset_secs`.
-    rate_limit_state: std::sync::Mutex<Option<(RateLimitInfo, Instant)>>,
+    /// Tracks observed rate limit headers and in-flight requests across concurrent workers.
+    rate_limit: RateLimitTracker,
     /// Whether to proactively sleep when the rate limit is exhausted.
     proactive_rate_limit_sleep: bool,
 }
@@ -233,7 +233,7 @@ impl Client {
                 retry_base_ms: cfg.retry_base_ms,
                 retry_ceiling_ms: cfg.retry_ceiling_ms,
                 serialization_format: cfg.serialization_format,
-                rate_limit_state: std::sync::Mutex::new(None),
+                rate_limit: RateLimitTracker::new(),
                 proactive_rate_limit_sleep: cfg.proactive_rate_limit_sleep,
             }),
         })
@@ -790,6 +790,7 @@ impl Client {
 
         let status = res.status();
         let rate_limit = RateLimitInfo::from_response(&res);
+        self.update_rate_limit_state(&rate_limit);
 
         if status == StatusCode::PAYLOAD_TOO_LARGE {
             return Err(HyperSyncResponseError::PayloadTooLarge);
@@ -868,6 +869,7 @@ impl Client {
 
             let status = res.status();
             let rate_limit = RateLimitInfo::from_response(&res);
+            self.update_rate_limit_state(&rate_limit);
 
             if status == StatusCode::PAYLOAD_TOO_LARGE {
                 return Err(HyperSyncResponseError::PayloadTooLarge);
@@ -937,6 +939,7 @@ impl Client {
 
         let status = res.status();
         let rate_limit = RateLimitInfo::from_response(&res);
+        self.update_rate_limit_state(&rate_limit);
 
         if status == StatusCode::PAYLOAD_TOO_LARGE {
             return Err(HyperSyncResponseError::PayloadTooLarge);
@@ -1031,24 +1034,29 @@ impl Client {
 
         let mut err = anyhow!("");
 
-        if self.inner.proactive_rate_limit_sleep {
-            if wait_on_rate_limit {
-                self.wait_for_rate_limit().await;
-            } else if let Some(rate_limit) = self.get_proactive_rate_limit_info() {
-                return Err(anyhow::anyhow!(HyperSyncResponseError::RateLimited {
-                    rate_limit
-                }));
-            }
-        }
-
         for _ in 0..self.inner.max_num_retries + 1 {
-            match self.get_arrow_impl(query).await {
+            let _permit = if self.inner.proactive_rate_limit_sleep {
+                if wait_on_rate_limit {
+                    Some(self.inner.rate_limit.acquire_permit().await)
+                } else if let Some(rate_limit) = self.get_proactive_rate_limit_info() {
+                    return Err(anyhow::anyhow!(HyperSyncResponseError::RateLimited {
+                        rate_limit
+                    }));
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let res = self.get_arrow_impl(query).await;
+            drop(_permit);
+
+            match res {
                 Ok(res) => {
-                    self.update_rate_limit_state(&res.rate_limit);
                     return Ok(res);
                 }
                 Err(HyperSyncResponseError::RateLimited { rate_limit }) => {
-                    self.update_rate_limit_state(&rate_limit);
                     if !wait_on_rate_limit {
                         return Err(anyhow::anyhow!(HyperSyncResponseError::RateLimited {
                             rate_limit
@@ -1372,36 +1380,16 @@ impl Client {
     /// Updated after every request (including inside streams). Returns `None`
     /// if no requests have been made yet or the server hasn't returned rate limit headers.
     pub fn rate_limit_info(&self) -> Option<RateLimitInfo> {
-        self.inner
-            .rate_limit_state
-            .lock()
-            .expect("rate_limit_state mutex poisoned")
-            .as_ref()
-            .map(|(info, _captured_at)| info.clone())
+        self.inner.rate_limit.latest_info()
     }
 
-    /// Returns the current rate limit info if the client is known to be rate-limited
-    /// and the reset window has not yet elapsed.
+    /// Returns the current rate limit info (with `reset_secs` adjusted to remaining time) if
+    /// the client is known to be rate-limited and the reset window has not yet elapsed.
     fn get_proactive_rate_limit_info(&self) -> Option<RateLimitInfo> {
-        let state = self
-            .inner
-            .rate_limit_state
-            .lock()
-            .expect("rate_limit_state mutex poisoned");
-        match state.as_ref() {
-            Some((info, captured_at)) if info.is_rate_limited() => {
-                let remaining_wait = info.suggested_wait_secs().map(|secs| {
-                    let elapsed = captured_at.elapsed().as_secs();
-                    secs.saturating_sub(elapsed)
-                });
-                if remaining_wait.unwrap_or(0) > 0 {
-                    Some(info.clone())
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
+        self.inner
+            .rate_limit
+            .proactive_wait_at(tokio::time::Instant::now())
+            .map(|(info, _)| info)
     }
 
     /// Waits until the current rate limit window resets, if the client is rate limited.
@@ -1413,31 +1401,14 @@ impl Client {
     /// This method is useful for consumers who want to explicitly wait before making
     /// requests, for example when coordinating rate limits across multiple systems.
     pub async fn wait_for_rate_limit(&self) {
-        if let Some(info) = self.get_proactive_rate_limit_info() {
-            let secs = info.suggested_wait_secs().unwrap_or(0);
-            if secs > 0 {
-                log::warn!(
-                    "rate limit exhausted ({info}), proactively waiting {secs}s for window reset. To increase your rate limits, upgrade your plan at https://envio.dev/app/api-tokens. For more info: https://docs.envio.dev/docs/HyperSync/api-tokens"
-                );
-                tokio::time::sleep(Duration::from_secs(secs)).await;
-            }
-        }
+        self.inner.rate_limit.wait_if_exhausted().await;
     }
 
     /// Updates the internally tracked rate limit state with the current timestamp.
     fn update_rate_limit_state(&self, rate_limit: &RateLimitInfo) {
-        // Only update if the response actually contained rate limit headers
-        if rate_limit.limit.is_some()
-            || rate_limit.remaining.is_some()
-            || rate_limit.reset_secs.is_some()
-        {
-            let mut state = self
-                .inner
-                .rate_limit_state
-                .lock()
-                .expect("rate_limit_state mutex poisoned");
-            *state = Some((rate_limit.clone(), Instant::now()));
-        }
+        self.inner
+            .rate_limit
+            .observe(rate_limit, tokio::time::Instant::now());
     }
 
     /// Getter for url field.
