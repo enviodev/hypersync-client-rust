@@ -48,6 +48,7 @@ pub fn block_header() -> SchemaRef {
         Field::new("send_count", quantity_dt(), NULLABLE),
         Field::new("send_root", hash_dt(), NULLABLE),
         Field::new("mix_hash", hash_dt(), NULLABLE),
+        Field::new("requests_hash", hash_dt(), NULLABLE),
     ])
     .into()
 }

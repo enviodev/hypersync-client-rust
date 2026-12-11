@@ -540,6 +540,12 @@ impl<'a> BlockReader<'a> {
         self.inner
             .get_nullable::<BinaryArray, Hash>(BlockField::MixHash.as_ref())
     }
+
+    /// The EIP-7685 requests hash.
+    pub fn requests_hash(&self) -> Result<Option<Hash>, ReadError> {
+        self.inner
+            .get_nullable::<BinaryArray, Hash>(BlockField::RequestsHash.as_ref())
+    }
 }
 
 /// Reader for transaction data from Arrow batches.
@@ -1191,6 +1197,7 @@ mod tests {
                 BlockField::SendCount => assert_nullable(BlockReader::send_count, field),
                 BlockField::SendRoot => assert_nullable(BlockReader::send_root, field),
                 BlockField::MixHash => assert_nullable(BlockReader::mix_hash, field),
+                BlockField::RequestsHash => assert_nullable(BlockReader::requests_hash, field),
                 // Non-nullable fields
                 BlockField::Number => assert_not_nullable(BlockReader::number, field),
                 BlockField::Hash => assert_not_nullable(BlockReader::hash, field),
@@ -1593,6 +1600,7 @@ mod tests {
                         BlockField::SendCount => assert_ok(block_reader.send_count()),
                         BlockField::SendRoot => assert_ok(block_reader.send_root()),
                         BlockField::MixHash => assert_ok(block_reader.mix_hash()),
+                        BlockField::RequestsHash => assert_ok(block_reader.requests_hash()),
                     }
                 }
             }

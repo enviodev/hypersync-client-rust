@@ -57,6 +57,7 @@ pub struct BlockHeader {
     pub send_count: Option<Quantity>,
     pub send_root: Option<Hash>,
     pub mix_hash: Option<Hash>,
+    pub requests_hash: Option<Hash>,
 }
 
 /// Evm block object

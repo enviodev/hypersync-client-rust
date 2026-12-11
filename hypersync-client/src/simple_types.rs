@@ -247,6 +247,9 @@ pub struct Block {
     /// nonce, proves that a sufficient amount of computation has been carried out on this block;
     /// formally Hm.
     pub mix_hash: Option<Hash>,
+    /// Commitment to the block's execution layer requests, added in
+    /// [EIP-7685](https://eips.ethereum.org/EIPS/eip-7685).
+    pub requests_hash: Option<Hash>,
 }
 
 /// Transaction object
@@ -572,6 +575,7 @@ mod tests {
             BlockField::SendCount => block.send_count.is_none(),
             BlockField::SendRoot => block.send_root.is_none(),
             BlockField::MixHash => block.mix_hash.is_none(),
+            BlockField::RequestsHash => block.requests_hash.is_none(),
         }
     }
 

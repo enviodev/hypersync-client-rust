@@ -292,6 +292,7 @@ pub enum BlockField {
     L1BlockNumber,
     SendCount,
     SendRoot,
+    RequestsHash,
 }
 
 impl Ord for BlockField {
@@ -327,7 +328,8 @@ impl BlockField {
             | BlockField::L1BlockNumber
             | BlockField::SendCount
             | BlockField::SendRoot
-            | BlockField::MixHash => true,
+            | BlockField::MixHash
+            | BlockField::RequestsHash => true,
             BlockField::Number
             | BlockField::Hash
             | BlockField::ParentHash
@@ -390,6 +392,7 @@ impl BlockField {
             }
             BlockField::SendCount => crate::hypersync_net_types_capnp::BlockField::SendCount,
             BlockField::SendRoot => crate::hypersync_net_types_capnp::BlockField::SendRoot,
+            BlockField::RequestsHash => crate::hypersync_net_types_capnp::BlockField::RequestsHash,
         }
     }
 
@@ -438,6 +441,7 @@ impl BlockField {
             }
             crate::hypersync_net_types_capnp::BlockField::SendCount => BlockField::SendCount,
             crate::hypersync_net_types_capnp::BlockField::SendRoot => BlockField::SendRoot,
+            crate::hypersync_net_types_capnp::BlockField::RequestsHash => BlockField::RequestsHash,
         }
     }
 }

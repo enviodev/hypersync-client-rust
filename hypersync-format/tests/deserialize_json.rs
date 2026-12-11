@@ -33,6 +33,28 @@ fn test_block_without_tx_deserialize() {
 }
 
 #[test]
+fn test_block_requests_hash_deserialize() {
+    let file = read_json_file("block_without_tx.json");
+    let mut json: serde_json::Value = serde_json::from_str(&file).unwrap();
+
+    // Blocks from before Prague have no `requestsHash`.
+    let block: Block<Hash> = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(block.header.requests_hash, None);
+
+    let requests_hash = "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    json["requestsHash"] = requests_hash.into();
+    let block: Block<Hash> = serde_json::from_value(json).unwrap();
+    assert_eq!(
+        block.header.requests_hash,
+        Some(Hash::decode_hex(requests_hash).unwrap())
+    );
+
+    // The field keeps its RPC name when serialized.
+    let out = serde_json::to_value(&block.header).unwrap();
+    assert_eq!(out["requestsHash"], requests_hash);
+}
+
+#[test]
 fn test_block_with_tx_deserialize() {
     let file = read_json_file("block_with_tx.json");
     let _: Block<Transaction> = serde_json::from_str(&file).unwrap();
