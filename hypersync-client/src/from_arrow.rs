@@ -120,6 +120,8 @@ impl<'a> TryFrom<&'a BlockReader<'_>> for Block {
         let send_count = to_nested_opt(reader.send_count()).context("read field send_count")?;
         let send_root = to_nested_opt(reader.send_root()).context("read field send_root")?;
         let mix_hash = to_nested_opt(reader.mix_hash()).context("read field mix_hash")?;
+        let requests_hash =
+            to_nested_opt(reader.requests_hash()).context("read field requests_hash")?;
 
         Ok(Self {
             number,
@@ -150,6 +152,7 @@ impl<'a> TryFrom<&'a BlockReader<'_>> for Block {
             send_count,
             send_root,
             mix_hash,
+            requests_hash,
         })
     }
 }
