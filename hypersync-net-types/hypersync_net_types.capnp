@@ -122,6 +122,7 @@ enum BlockField {
     l1BlockNumber @25;
     sendCount @26;
     sendRoot @27;
+    requestsHash @28;
 }
 
 enum TransactionField {
